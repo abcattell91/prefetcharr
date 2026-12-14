@@ -4,10 +4,14 @@ use tracing::debug;
 
 use crate::{
     config,
-    media_server::User,
+    media_server::{EpisodeRef, User},
     sonarr::{EpisodeResource, QualityProfileResource},
     util::time::parse_utc_timestamp,
 };
+
+/// Prefix of the tag that remembers which quality profile a boosted series
+/// came from, so it can be switched back later.
+pub const RESTORE_TAG_PREFIX: &str = "prefetcharr-restore-";
 
 /// A per-user rule that upgrades upcoming episodes instead of merely fetching
 /// the missing ones.
@@ -18,6 +22,11 @@ pub struct Rule {
     pub prefetch_num: usize,
     pub tag: String,
     pub search_cooldown: Duration,
+    /// `None` leaves boosted series boosted; `Some(d)` restores the previous
+    /// profile once nobody has watched the series for `d`.
+    pub restore_after: Option<Duration>,
+    /// Fallback for series whose previous profile was never recorded
+    pub restore_profile: Option<String>,
 }
 
 impl From<config::Boost> for Rule {
@@ -28,6 +37,8 @@ impl From<config::Boost> for Rule {
             prefetch_num: boost.prefetch_num,
             tag: boost.tag,
             search_cooldown: Duration::from_secs(boost.search_cooldown),
+            restore_after: boost.restore_after.map(Duration::from_secs),
+            restore_profile: boost.restore_profile,
         }
     }
 }
@@ -109,7 +120,70 @@ pub fn select_upgrades(
         .collect()
 }
 
-fn needs_upgrade(episode: &EpisodeResource, profile: &QualityProfileResource) -> bool {
+/// The tag recording that a series was on `profile` before it was boosted.
+///
+/// The ID is what gets read back, so a renamed profile is still found; the
+/// name is only there so the tag means something in Sonarr's series list.
+/// Sonarr only accepts `a-z`, `0-9` and `-` in tag labels.
+pub fn restore_tag_label(profile: &QualityProfileResource) -> String {
+    let mut slug = String::new();
+    for c in profile.name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+
+    if slug.is_empty() {
+        format!("{RESTORE_TAG_PREFIX}{}", profile.id)
+    } else {
+        format!("{RESTORE_TAG_PREFIX}{}-{slug}", profile.id)
+    }
+}
+
+/// The quality profile ID a restore tag label records, if it is one.
+pub fn parse_restore_tag(label: &str) -> Option<i32> {
+    let rest = label.strip_prefix(RESTORE_TAG_PREFIX)?;
+    let id = rest.split('-').next()?;
+    id.parse().ok()
+}
+
+/// Episodes the boosted viewers have finished whose file the restored profile
+/// does not allow — the boosted files to be replaced.
+///
+/// "Finished" means before `watched_up_to`: the earliest episode any boosted
+/// viewer was last seen starting. The episode a viewer stopped on is not
+/// counted, as there is no telling whether they got to its end.
+///
+/// A file whose quality the profile allows is left alone even if it was
+/// fetched during the boost: it is within what the series had before. So is
+/// a quality the profile does not list at all, which Sonarr never produces on
+/// purpose. Specials are never part of a boost.
+pub fn select_restores(
+    episodes: &[EpisodeResource],
+    profile: &QualityProfileResource,
+    watched_up_to: EpisodeRef,
+) -> Vec<EpisodeResource> {
+    episodes
+        .iter()
+        .filter(|e| e.season_number != 0)
+        .filter(|e| EpisodeRef::new(e.season_number, e.episode_number) < watched_up_to)
+        .filter(|e| {
+            e.episode_file
+                .as_ref()
+                .and_then(|f| f.quality())
+                .and_then(|q| profile.allows(q.id))
+                == Some(false)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether Sonarr considers the episode's file improvable under `profile`,
+/// i.e. whether a search can replace it.
+pub fn needs_upgrade(episode: &EpisodeResource, profile: &QualityProfileResource) -> bool {
     let Some(file) = &episode.episode_file else {
         // Without a file there is nothing to upgrade — but there may be
         // something to fetch.
@@ -135,7 +209,7 @@ mod test {
     use std::{collections::HashSet, time::Duration};
 
     use crate::{
-        media_server::User,
+        media_server::{EpisodeRef, User},
         sonarr::{EpisodeFileResource, EpisodeResource, QualityProfileResource},
     };
 
@@ -147,6 +221,8 @@ mod test {
             name: "HQ-1080p".to_string(),
             cutoff_format_score,
             upgrade_allowed: Some(true),
+            cutoff: None,
+            items: Vec::new(),
         }
     }
 
@@ -294,6 +370,8 @@ mod test {
             prefetch_num: 5,
             tag: "hq".to_string(),
             search_cooldown: 0,
+            restore_after: None,
+            restore_profile: None,
         });
 
         assert!(rule.matches(&User {
@@ -319,11 +397,118 @@ mod test {
             prefetch_num: 5,
             tag: "hq".to_string(),
             search_cooldown: 0,
+            restore_after: None,
+            restore_profile: None,
         });
 
         assert!(!rule.matches(&User {
             name: "Hans".to_string(),
             id: "1".to_string()
         }));
+    }
+
+    // ---- restoring ----
+
+    /// A 1080p profile that allows WEB qualities as one group, with Bluray and
+    /// Remux listed but not wanted.
+    fn web_profile() -> QualityProfileResource {
+        serde_json::from_value(serde_json::json!({
+            "id": 4,
+            "name": "WEB-1080p",
+            "upgradeAllowed": true,
+            "cutoff": 1001,
+            "items": [
+                {"quality": {"id": 4, "name": "HDTV-1080p"}, "items": [], "allowed": true},
+                {"id": 1001, "name": "WEB 1080p", "allowed": true, "items": [
+                    {"quality": {"id": 3, "name": "WEBDL-1080p"}, "items": [], "allowed": true},
+                    {"quality": {"id": 15, "name": "WEBRip-1080p"}, "items": [], "allowed": true},
+                ]},
+                {"quality": {"id": 7, "name": "Bluray-1080p"}, "items": [], "allowed": false},
+                {"quality": {"id": 20, "name": "Bluray-1080p Remux"}, "items": [], "allowed": false},
+            ],
+        }))
+        .unwrap()
+    }
+
+    fn episode_with_quality(
+        season: i32,
+        number: i32,
+        quality: Option<(i32, &str)>,
+    ) -> EpisodeResource {
+        let file = quality.map(|(id, name)| {
+            serde_json::json!({
+                "qualityCutoffNotMet": true,
+                "quality": {"quality": {"id": id, "name": name}, "revision": {"version": 1}},
+            })
+        });
+        serde_json::from_value(serde_json::json!({
+            "id": season * 100 + number,
+            "seasonNumber": season,
+            "episodeNumber": number,
+            "hasFile": file.is_some(),
+            "monitored": true,
+            "episodeFile": file,
+        }))
+        .unwrap()
+    }
+
+    // Qualities are allowed individually or through their group, and a
+    // quality the profile does not list at all is unknown rather than refused
+    #[test]
+    fn profile_allows() {
+        let profile = web_profile();
+        assert_eq!(profile.allows(4), Some(true));
+        assert_eq!(profile.allows(15), Some(true), "member of an allowed group");
+        assert_eq!(profile.allows(20), Some(false));
+        assert_eq!(profile.allows(99), None);
+        assert_eq!(profile.cutoff_name(), Some("WEB 1080p"));
+    }
+
+    // The tag keeps the profile ID for lookups and a readable name for people
+    #[test]
+    fn restore_tag_round_trip() {
+        let mut profile = web_profile();
+        let label = super::restore_tag_label(&profile);
+        assert_eq!(label, "prefetcharr-restore-4-web-1080p");
+        assert_eq!(super::parse_restore_tag(&label), Some(4));
+
+        profile.name = "  HD – 720p/1080p ".to_string();
+        assert_eq!(
+            super::restore_tag_label(&profile),
+            "prefetcharr-restore-4-hd-720p-1080p"
+        );
+
+        profile.name = "★".to_string();
+        assert_eq!(super::restore_tag_label(&profile), "prefetcharr-restore-4");
+        assert_eq!(super::parse_restore_tag("prefetcharr-restore-4"), Some(4));
+
+        assert_eq!(super::parse_restore_tag("prefetcharr-boosted"), None);
+        assert_eq!(super::parse_restore_tag("prefetcharr-restore-"), None);
+        assert_eq!(super::parse_restore_tag("other-restore-4"), None);
+    }
+
+    // Only finished episodes holding a quality the profile does not allow are
+    // restored: not the one the viewer stopped on, not anything after it, not
+    // allowed qualities, not specials, not episodes without a file
+    #[test]
+    fn select_restores() {
+        let remux = Some((20, "Bluray-1080p Remux"));
+        let episodes = [
+            episode_with_quality(0, 1, remux),                     // special
+            episode_with_quality(1, 1, remux),                     // finished, boosted
+            episode_with_quality(1, 2, Some((3, "WEBDL-1080p"))),  // finished, allowed
+            episode_with_quality(1, 3, None),                      // finished, no file
+            episode_with_quality(1, 4, Some((7, "Bluray-1080p"))), // finished, boosted
+            episode_with_quality(1, 5, remux),                     // stopped here
+            episode_with_quality(1, 6, remux),                     // not watched yet
+            episode_with_quality(2, 1, remux),                     // not watched yet
+        ];
+
+        let selected: Vec<(i32, i32)> =
+            super::select_restores(&episodes, &web_profile(), EpisodeRef::new(1, 5))
+                .iter()
+                .map(|e| (e.season_number, e.episode_number))
+                .collect();
+        assert_eq!(selected, [(1, 1), (1, 4)]);
     }
 }

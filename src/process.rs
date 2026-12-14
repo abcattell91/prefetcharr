@@ -9,11 +9,11 @@ use std::{
 
 use anyhow::{Context as _, anyhow};
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument as _, debug, error, info, info_span, warn};
 
 use crate::{
     Message, boost,
-    media_server::{EpisodeRef, NowPlaying, PrefetchKey, Queue, Series, WatchKey},
+    media_server::{EpisodeRef, NowPlaying, PrefetchKey, Queue, Series, User, WatchKey},
     sonarr,
     util::{once::Seen, time},
 };
@@ -127,6 +127,49 @@ struct Attempt {
     count: u32,
 }
 
+/// A series a boost rule with `restore_after` switched onto its boosted
+/// profile, followed so it can be switched back once nobody watches it.
+///
+/// Sonarr's quality profile belongs to the whole series, so it cannot be
+/// switched back one episode at a time while the boosted viewer is still
+/// watching: the episodes ahead need the boosted profile until they land.
+/// Restoring therefore waits until the series has gone quiet, then deals with
+/// every episode the boosted viewers finished in the meantime.
+struct Boosted {
+    title: String,
+    /// The series as the media server names it, to notice anybody watching it
+    /// without asking Sonarr
+    media: Series,
+    rule: boost::Rule,
+    boost_profile_id: i32,
+    /// Furthest episode each boosted viewer has started. Everything before
+    /// the earliest of these, every one of them has watched.
+    positions: HashMap<User, EpisodeRef>,
+    /// Last time anybody, boosted or not, was seen watching the series
+    last_activity: Instant,
+    phase: Phase,
+}
+
+enum Phase {
+    /// On the boosted profile
+    Boosted,
+    /// Back on `profile`, waiting for the finished episodes to be replaced
+    Restoring {
+        profile: sonarr::QualityProfileResource,
+        /// Restore searches issued per episode ID
+        searches: HashMap<i32, u32>,
+        /// Episode IDs already warned about as irreplaceable
+        warned: HashSet<i32>,
+    },
+}
+
+enum RestoreStep {
+    /// Check again on the next tick
+    Pending,
+    /// Nothing left to do, stop following the series
+    Done,
+}
+
 pub struct Actor {
     rx: mpsc::Receiver<Message>,
     instances: Vec<Instance>,
@@ -144,6 +187,8 @@ pub struct Actor {
     // `None` disables the off-season sweep; `Some(d)` is the minimum delay
     // before sweeping the same season again.
     sweep: Option<Duration>,
+    // Boosted series to switch back once idle, by (instance index, series ID)
+    boosted: HashMap<(usize, i32), Boosted>,
 }
 
 impl Actor {
@@ -172,6 +217,7 @@ impl Actor {
             watching: HashMap::new(),
             retry,
             sweep: None,
+            boosted: HashMap::new(),
         }
     }
 
@@ -203,6 +249,7 @@ impl Actor {
                 _ = gc.tick() => {
                     self.gc();
                     self.publish_has_pending();
+                    self.restore_idle().await;
                 }
             }
         }
@@ -211,6 +258,7 @@ impl Actor {
     pub async fn prefetch(&mut self, np: NowPlaying) -> anyhow::Result<()> {
         self.refresh_pending(&np);
         self.touch_watch(&np);
+        self.touch_boosted(&np);
 
         let result = self.run_prefetch(&np).await;
 
@@ -302,6 +350,9 @@ impl Actor {
             Some(rule) => Some(self.apply_boost(&client, &mut series, rule).await?),
             None => None,
         };
+        if let (Some(rule), Some(profile)) = (&rule, &boost) {
+            self.track_boost(index, &series, np, rule, profile);
+        }
 
         // A boosted series must never be searched season-wise: Sonarr replaces
         // files in place on upgrade, and a season pack covers the episode being
@@ -367,7 +418,15 @@ impl Actor {
 
         let tag_id = client.resolve_or_create_tag(&rule.tag).await?;
 
-        if series.apply_boost(profile.id, tag_id) {
+        // Recorded before the switch, while the series still shows where it
+        // came from. Only when it is actually leaving that profile, so the tag
+        // always names the profile it had before this boost.
+        let mut changed = false;
+        if rule.restore_after.is_some() && series.quality_profile_id != profile.id {
+            changed |= remember_profile(client, series).await?;
+        }
+
+        if series.apply_boost(profile.id, tag_id) || changed {
             info!(
                 profile = profile.name,
                 profile_id = profile.id,
@@ -378,6 +437,104 @@ impl Actor {
         }
 
         Ok(profile)
+    }
+
+    /// Follow a boosted series so it can be restored later. Only for rules with
+    /// `restore_after`; without it a boost stays until reverted by hand.
+    fn track_boost(
+        &mut self,
+        index: usize,
+        series: &sonarr::SeriesResource,
+        np: &NowPlaying,
+        rule: &boost::Rule,
+        profile: &sonarr::QualityProfileResource,
+    ) {
+        if rule.restore_after.is_none() {
+            return;
+        }
+
+        let here = EpisodeRef::new(np.season, np.episode);
+        let record = self
+            .boosted
+            .entry((index, series.id))
+            .or_insert_with(|| Boosted {
+                title: series.title.clone().unwrap_or_else(|| "?".to_string()),
+                media: np.series.clone(),
+                rule: rule.clone(),
+                boost_profile_id: profile.id,
+                positions: HashMap::new(),
+                last_activity: Instant::now(),
+                phase: Phase::Boosted,
+            });
+
+        if matches!(record.phase, Phase::Restoring { .. }) {
+            // Downloads already grabbed for the restore may now be refused on
+            // import: under the boosted profile they are not an upgrade. The
+            // episodes stay finished and are picked up again next time.
+            info!("boosted again before the previous restore finished");
+        }
+        record.phase = Phase::Boosted;
+        record.rule = rule.clone();
+        record.boost_profile_id = profile.id;
+        record.last_activity = Instant::now();
+
+        let position = record.positions.entry(np.user.clone()).or_insert(here);
+        *position = (*position).max(here);
+    }
+
+    /// Anybody watching a boosted series, boosted or not, postpones restoring
+    /// it: a restore replaces files, possibly the one being streamed.
+    fn touch_boosted(&mut self, np: &NowPlaying) {
+        let now = Instant::now();
+        for record in self.boosted.values_mut() {
+            if record.media == np.series {
+                record.last_activity = now;
+            }
+        }
+    }
+
+    /// Restore the boosted series nobody has watched for their rule's
+    /// `restore_after`, and follow up on those already being restored.
+    ///
+    /// Never sooner than `pending_ttl`, which spans more than one poll: the
+    /// absence of a session between two polls says nothing.
+    pub async fn restore_idle(&mut self) {
+        let now = Instant::now();
+        let min_idle = self.pending_ttl;
+        let due: Vec<(usize, i32)> = self
+            .boosted
+            .iter()
+            .filter(|(_, r)| {
+                r.rule.restore_after.is_some_and(|after| {
+                    now.saturating_duration_since(r.last_activity) >= after.max(min_idle)
+                })
+            })
+            .map(|(key, _)| *key)
+            .collect();
+
+        for key in due {
+            let (index, series_id) = key;
+            let Some(mut record) = self.boosted.remove(&key) else {
+                continue;
+            };
+            let instance = &self.instances[index];
+            let span = info_span!("restore", instance = instance.name, title = record.title);
+            match record
+                .restore(&instance.client, series_id)
+                .instrument(span)
+                .await
+            {
+                Ok(RestoreStep::Pending) => {
+                    self.boosted.insert(key, record);
+                }
+                Ok(RestoreStep::Done) => {}
+                Err(e) => {
+                    // Most likely Sonarr being unreachable; try again next tick.
+                    error!(title = record.title, "Failed to restore: {e:#}");
+                    self.boosted.insert(key, record);
+                }
+            }
+        }
     }
 
     /// The pre-existing behaviour: make sure the next `prefetch_num` episodes
@@ -892,6 +1049,321 @@ impl Actor {
     }
 }
 
+/// Tag the series with the quality profile it is on now, replacing any older
+/// record. Returns whether the series' tags changed.
+async fn remember_profile(
+    client: &sonarr::Client,
+    series: &mut sonarr::SeriesResource,
+) -> anyhow::Result<bool> {
+    let previous = client
+        .quality_profiles()
+        .await
+        .context("retrieving quality profiles")?
+        .into_iter()
+        .find(|p| p.id == series.quality_profile_id);
+    let Some(previous) = previous else {
+        warn!(
+            profile_id = series.quality_profile_id,
+            "cannot tell which quality profile the series is on, \
+             it will need `restore_profile` to be restored"
+        );
+        return Ok(false);
+    };
+
+    let label = boost::restore_tag_label(&previous);
+    let labels = client.tag_labels().await?;
+    let tag_id = match labels.iter().find(|(_, l)| **l == label) {
+        Some((id, _)) => *id,
+        None => client
+            .create_tag(&label)
+            .await
+            .with_context(|| format!("creating tag {label}"))?,
+    };
+    let stale: Vec<i32> = series
+        .tags
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| *id != tag_id)
+        .filter(|id| {
+            labels
+                .get(id)
+                .is_some_and(|l| boost::parse_restore_tag(l).is_some())
+        })
+        .collect();
+
+    debug!(
+        profile = previous.name,
+        tag = label,
+        "remembering the previous quality profile"
+    );
+    Ok(series.replace_tag(tag_id, &stale))
+}
+
+impl Boosted {
+    /// One step of switching the series back: the profile switch on the first
+    /// call, then searches for the finished episodes until none holds a boosted
+    /// file any more, then removing the tags.
+    async fn restore(
+        &mut self,
+        client: &sonarr::Client,
+        series_id: i32,
+    ) -> anyhow::Result<RestoreStep> {
+        let Some(mut series) = client.series_by_id(series_id).await? else {
+            info!("series is no longer in Sonarr, nothing to restore");
+            return Ok(RestoreStep::Done);
+        };
+        let labels = client.tag_labels().await?;
+
+        let profile = match &self.phase {
+            Phase::Restoring { profile, .. } => {
+                // A dry run never applied the switch, so the profile is still
+                // the boosted one; that is not a change by hand.
+                if series.quality_profile_id != profile.id && !client.is_dry_run() {
+                    info!("quality profile was changed by hand, leaving the series alone");
+                    return Ok(RestoreStep::Done);
+                }
+                profile.clone()
+            }
+            Phase::Boosted => {
+                let Some(profile) = self.switch_back(client, &mut series, &labels).await? else {
+                    return Ok(RestoreStep::Done);
+                };
+                self.phase = Phase::Restoring {
+                    profile: profile.clone(),
+                    searches: HashMap::new(),
+                    warned: HashSet::new(),
+                };
+                profile
+            }
+        };
+
+        let Some(watched_up_to) = self.positions.values().min().copied() else {
+            return Ok(RestoreStep::Done);
+        };
+
+        // Read after the switch: `qualityCutoffNotMet` is evaluated against the
+        // series' current profile, and that is what says whether a search can
+        // replace a file.
+        let episodes = client
+            .episodes(&series, true)
+            .await
+            .context("fetching episodes to restore")?;
+        let boosted = boost::select_restores(&episodes, &profile, watched_up_to);
+
+        if boosted.is_empty() {
+            let ids: Vec<i32> = labels
+                .iter()
+                .filter(|(_, l)| **l == self.rule.tag || boost::parse_restore_tag(l).is_some())
+                .map(|(id, _)| *id)
+                .collect();
+            info!(
+                profile = profile.name,
+                "Restored: every finished episode is back at the previous quality, \
+                 removing the boost tag"
+            );
+            if series.remove_tags(&ids) {
+                client.put_series(&series).await?;
+            }
+            return Ok(RestoreStep::Done);
+        }
+
+        self.search_finished(client, series.id, &profile, boosted)
+            .await?;
+
+        if client.is_dry_run() {
+            info!("dry run: not following the restore any further");
+            return Ok(RestoreStep::Done);
+        }
+
+        Ok(RestoreStep::Pending)
+    }
+
+    /// Search the finished episodes that still hold a boosted file, as far as
+    /// Sonarr can replace them and they are not already on their way.
+    async fn search_finished(
+        &mut self,
+        client: &sonarr::Client,
+        series_id: i32,
+        profile: &sonarr::QualityProfileResource,
+        boosted: Vec<sonarr::EpisodeResource>,
+    ) -> anyhow::Result<()> {
+        let queued = client
+            .queued_episode_ids(series_id)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("cannot read the download queue: {e:#}");
+                HashSet::new()
+            });
+        let now = time::now().and_then(|n| i64::try_from(n).ok()).unwrap_or(0);
+        let cooldown = i64::try_from(self.rule.search_cooldown.as_secs()).unwrap_or(i64::MAX);
+
+        let Phase::Restoring {
+            searches, warned, ..
+        } = &mut self.phase
+        else {
+            unreachable!("switched to restoring above");
+        };
+
+        let mut to_search = Vec::new();
+        for mut e in boosted {
+            let episode = EpisodeRef::new(e.season_number, e.episode_number);
+
+            // Sonarr never replaces a file with one it ranks lower. Unless the
+            // profile ranks the boosted quality below its cutoff, a search
+            // finds nothing to grab. A dry run never switched the profile, so
+            // what Sonarr reports here would be about the boosted one.
+            if !client.is_dry_run() && !boost::needs_upgrade(&e, profile) {
+                if warned.insert(e.id) {
+                    let quality = e
+                        .episode_file
+                        .as_ref()
+                        .and_then(|f| f.quality())
+                        .map_or("?", |q| q.name.as_str());
+                    let cutoff = profile.cutoff_name().unwrap_or("its cutoff");
+                    warn!(
+                        %episode,
+                        "{episode} is {quality}, which {profile} does not allow, but \
+                         Sonarr ranks it above {cutoff} and never replaces a file with \
+                         a lower ranked one. In Sonarr, drag {quality} below {cutoff} in \
+                         {profile}'s quality list so it can be replaced",
+                        profile = profile.name,
+                    );
+                }
+                continue;
+            }
+
+            if queued.contains(&e.id) {
+                debug!(%episode, "already downloading");
+                continue;
+            }
+
+            // The first search for a restore goes out at once, whatever the
+            // boost searched recently. Repeats wait out the cooldown: a release
+            // missing an hour ago rarely turns up since.
+            let searched_before = searches.get(&e.id).is_some_and(|n| *n > 0);
+            let recent = e
+                .last_search_time
+                .as_deref()
+                .and_then(time::parse_utc_timestamp)
+                .is_some_and(|last| now.saturating_sub(last) < cooldown);
+            if searched_before && recent {
+                debug!(%episode, "searched recently, skipping");
+                continue;
+            }
+
+            e.monitored = true;
+            to_search.push(e);
+        }
+
+        if !to_search.is_empty() {
+            info!(
+                profile = profile.name,
+                "Searching finished episodes at the restored quality"
+            );
+            client.update_episode_monitoring(&to_search).await?;
+            client.search_episodes(&to_search).await?;
+
+            for e in &to_search {
+                let count = searches.entry(e.id).or_insert(0);
+                *count += 1;
+                if *count >= RETRY_WARN_AFTER {
+                    warn!(
+                        episode = %EpisodeRef::new(e.season_number, e.episode_number),
+                        attempts = *count,
+                        "still no release at the restored quality after repeated searches"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Switch the series back to the profile it had before the boost. `None`
+    /// when that is unknown or the series should be left alone.
+    async fn switch_back(
+        &self,
+        client: &sonarr::Client,
+        series: &mut sonarr::SeriesResource,
+        labels: &HashMap<i32, String>,
+    ) -> anyhow::Result<Option<sonarr::QualityProfileResource>> {
+        let profiles = client
+            .quality_profiles()
+            .await
+            .context("retrieving quality profiles")?;
+
+        let remembered = series
+            .tags
+            .iter()
+            .flatten()
+            .filter_map(|id| labels.get(id))
+            .find_map(|l| boost::parse_restore_tag(l))
+            .and_then(|id| {
+                let found = profiles.iter().find(|p| p.id == id);
+                if found.is_none() {
+                    warn!(
+                        profile_id = id,
+                        "the recorded previous quality profile no longer exists"
+                    );
+                }
+                found
+            });
+        let fallback = || {
+            let name = self.rule.restore_profile.as_ref()?;
+            let found = profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name));
+            if found.is_none() {
+                warn!(
+                    profile = name,
+                    "no quality profile named after `restore_profile`"
+                );
+            }
+            found
+        };
+        let Some(target) = remembered.or_else(fallback).cloned() else {
+            warn!(
+                "not restoring: the quality profile the series had before the boost is \
+                 unknown. It was boosted before restoring was enabled; set \
+                 `restore_profile` or switch it back by hand"
+            );
+            return Ok(None);
+        };
+
+        if target.id == self.boost_profile_id {
+            warn!(
+                profile = target.name,
+                "not restoring: the profile to restore is the boosted one"
+            );
+            return Ok(None);
+        }
+        if series.quality_profile_id == target.id {
+            // Already switched back, by hand or before a restart.
+            return Ok(Some(target));
+        }
+        if series.quality_profile_id != self.boost_profile_id {
+            info!("quality profile was changed by hand since the boost, leaving the series alone");
+            return Ok(None);
+        }
+
+        if target.upgrade_allowed == Some(false) {
+            warn!(
+                profile = target.name,
+                "the restored profile has upgrades disabled, \
+                 Sonarr will not replace any boosted file under it"
+            );
+        }
+        info!(
+            profile = target.name,
+            profile_id = target.id,
+            "Nobody is watching any more, restoring the previous quality profile"
+        );
+        series.quality_profile_id = target.id;
+        client.put_series(series).await?;
+
+        Ok(Some(target))
+    }
+}
+
 /// Pick the episodes of a tracked window that are worth searching for again.
 ///
 /// Kept out of `retry_unfulfilled` so the filtering rules read as a list rather
@@ -950,8 +1422,8 @@ mod test {
     use crate::{
         boost,
         fake_sonarr::{
-            FakeSonarr, make_episode, make_episode_with_file, make_quality_profile, make_season,
-            make_series,
+            FakeSonarr, make_episode, make_episode_with_file, make_episode_with_quality,
+            make_quality_profile, make_quality_profile_with_items, make_season, make_series,
         },
         media_server::{EpisodeRef, NowPlaying, Queue, Series, User, test::np_default},
         util::once,
@@ -1021,6 +1493,8 @@ mod test {
             prefetch_num,
             tag: "hq-boosted".to_string(),
             search_cooldown: 0,
+            restore_after: None,
+            restore_profile: None,
         })
     }
 
@@ -2622,6 +3096,477 @@ mod test {
             fake.commands(),
             vec![json!({"name": "EpisodeSearch", "episodeIds": [14]})]
         );
+        Ok(())
+    }
+
+    // ---- restoring boosted series ----
+
+    const WEBDL: (i32, &str) = (3, "WEBDL-1080p");
+    const REMUX: (i32, &str) = (20, "Remux-1080p");
+
+    /// `WEB-1080p` (ID 1, the series' own) does not allow Remux; `HQ-1080p`
+    /// (ID 9, the boost) does.
+    fn add_restore_profiles(fake: &FakeSonarr) {
+        fake.add_quality_profile(make_quality_profile_with_items(
+            1,
+            "WEB-1080p",
+            WEBDL.0,
+            &[(REMUX.0, REMUX.1, false), (WEBDL.0, WEBDL.1, true)],
+        ));
+        fake.add_quality_profile(make_quality_profile_with_items(
+            9,
+            "HQ-1080p",
+            REMUX.0,
+            &[(WEBDL.0, WEBDL.1, true), (REMUX.0, REMUX.1, true)],
+        ));
+    }
+
+    /// Every episode on disk as WEB-DL, below the boosted profile's cutoff.
+    fn web_episodes() -> Vec<serde_json::Value> {
+        let mut eps = Vec::new();
+        for s in 1..=2 {
+            for e in 1..=8 {
+                eps.push(make_episode_with_quality(
+                    s * 10 + e,
+                    1234,
+                    s,
+                    e,
+                    WEBDL,
+                    true,
+                ));
+            }
+        }
+        eps
+    }
+
+    fn restore_rule(users: &[&str], restore_profile: Option<&str>) -> boost::Rule {
+        boost::Rule::from(crate::config::Boost {
+            users: users.iter().map(ToString::to_string).collect(),
+            quality_profile: "HQ-1080p".to_string(),
+            prefetch_num: 2,
+            tag: "hq-boosted".to_string(),
+            // Long, to show the first restore search ignores it and repeats
+            // honour it.
+            search_cooldown: 3600,
+            // Clamped to `pending_ttl`, which the tests keep tiny.
+            restore_after: Some(0),
+            restore_profile: restore_profile.map(ToString::to_string),
+        })
+    }
+
+    fn actor_with_restore(fake: &FakeSonarr, rule: boost::Rule) -> super::Actor {
+        let mut actor = actor_with_boost(fake, 2, false, rule);
+        actor.pending_ttl = Duration::from_millis(50);
+        actor
+    }
+
+    async fn go_idle() {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    fn watching(user: User, season: i32, episode: i32) -> NowPlaying {
+        NowPlaying {
+            series: Series::Title("TestShow".to_string()),
+            season,
+            episode,
+            user,
+            ..np_default()
+        }
+    }
+
+    /// The labels of the series' tags, sorted.
+    fn series_tags(fake: &FakeSonarr) -> Vec<String> {
+        let tags = fake.tags();
+        let mut labels: Vec<String> = fake.series_state(1234)["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| tags.iter().find(|t| &t["id"] == id))
+            .filter_map(|t| t["label"].as_str().map(ToString::to_string))
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    // The whole cycle: watching s01e03 then s01e05 boosts the series and
+    // remembers its profile; once idle it is switched back and the finished
+    // episode holding a boosted file is searched; once that file is replaced
+    // the tags are removed
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_after_watching() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(web_episodes());
+        add_restore_profiles(&fake);
+        let mut actor = actor_with_restore(&fake, restore_rule(&["42"], None));
+
+        actor.prefetch(watching(boosted_user(), 1, 3)).await?;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(9)
+        );
+        assert_eq!(
+            series_tags(&fake),
+            ["hq-boosted", "prefetcharr-restore-1-web-1080p"]
+        );
+
+        // The upgrades of s01e04 and s01e05 land. Sonarr reports them below
+        // the cutoff of WEB-1080p, as it does once Remux is ranked below it.
+        fake.replace_file(14, REMUX, true);
+        fake.replace_file(15, REMUX, true);
+        actor.prefetch(watching(boosted_user(), 1, 5)).await?;
+        fake.replace_file(16, REMUX, true);
+        fake.replace_file(17, REMUX, true);
+        fake.clear_commands();
+
+        // Not idle yet: nothing happens
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(9)
+        );
+        assert!(fake.commands().is_empty());
+
+        go_idle().await;
+        actor.restore_idle().await;
+
+        // Back on WEB-1080p. Only s01e04 is searched: s01e01-03 still hold
+        // WEB-DL, s01e05 is where the viewer stopped, s01e06/07 are unwatched.
+        // It was searched moments ago by the boost, and still goes out.
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            fake.commands(),
+            vec![json!({"name": "EpisodeSearch", "episodeIds": [14]})]
+        );
+        assert!(fake.episode(14)["monitored"].as_bool().unwrap());
+        // Not finished yet, so still tagged
+        assert_eq!(
+            series_tags(&fake),
+            ["hq-boosted", "prefetcharr-restore-1-web-1080p"]
+        );
+
+        // Nothing landed yet: the repeat waits out the search cooldown
+        fake.clear_commands();
+        actor.restore_idle().await;
+        assert!(fake.commands().is_empty());
+
+        // The WEB-DL release is imported
+        fake.replace_file(14, WEBDL, false);
+        actor.restore_idle().await;
+        assert!(series_tags(&fake).is_empty());
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(1)
+        );
+        assert!(fake.commands().is_empty());
+
+        // And the series is no longer followed
+        actor.restore_idle().await;
+        assert!(actor.boosted.is_empty());
+        Ok(())
+    }
+
+    // Anybody watching the series, boosted or not, holds the restore off
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_waits_while_anyone_watches() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(web_episodes());
+        add_restore_profiles(&fake);
+        let mut actor = actor_with_restore(&fake, restore_rule(&["42"], None));
+        actor.pending_ttl = Duration::from_millis(300);
+
+        actor.prefetch(watching(boosted_user(), 1, 5)).await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let other = User {
+            name: "Other".to_string(),
+            id: "7".to_string(),
+        };
+        actor.prefetch(watching(other, 1, 2)).await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // 400ms since the boost, but only 200ms since anybody watched
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(9)
+        );
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    // With two boosted viewers, only what both have finished is restored
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_waits_for_every_boosted_viewer() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        let mut episodes = web_episodes();
+        for (index, id) in [(0, 11), (1, 12), (2, 13), (3, 14)] {
+            episodes[index] = make_episode_with_quality(id, 1234, 1, id - 10, REMUX, true);
+        }
+        fake.add_episodes(episodes);
+        add_restore_profiles(&fake);
+        let mut actor = actor_with_restore(&fake, restore_rule(&["42", "43"], None));
+
+        let behind = User {
+            name: "Behind".to_string(),
+            id: "43".to_string(),
+        };
+        actor.prefetch(watching(boosted_user(), 1, 5)).await?;
+        actor.prefetch(watching(behind, 1, 3)).await?;
+        fake.clear_commands();
+
+        go_idle().await;
+        actor.restore_idle().await;
+
+        assert_eq!(
+            fake.commands(),
+            vec![json!({"name": "EpisodeSearch", "episodeIds": [11, 12]})]
+        );
+        Ok(())
+    }
+
+    // When Sonarr ranks the boosted file above the restored profile's cutoff
+    // it would never replace it, so nothing is searched and the series stays
+    // tagged — until the profile is fixed
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_needs_boosted_quality_ranked_below_cutoff()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(web_episodes());
+        add_restore_profiles(&fake);
+        let mut actor = actor_with_restore(&fake, restore_rule(&["42"], None));
+
+        actor.prefetch(watching(boosted_user(), 1, 3)).await?;
+        // Under WEB-1080p as Sonarr ships it, Remux ranks above WEB-DL
+        fake.replace_file(11, REMUX, false);
+        fake.clear_commands();
+
+        go_idle().await;
+        actor.restore_idle().await;
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(1)
+        );
+        assert!(fake.commands().is_empty());
+        assert_eq!(
+            series_tags(&fake),
+            ["hq-boosted", "prefetcharr-restore-1-web-1080p"]
+        );
+
+        // The user drags Remux below WEB-DL in the profile
+        fake.replace_file(11, REMUX, true);
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.commands(),
+            vec![json!({"name": "EpisodeSearch", "episodeIds": [11]})]
+        );
+        Ok(())
+    }
+
+    // A series boosted before restoring was enabled has no record of its
+    // previous profile; `restore_profile` stands in for it
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_falls_back_to_restore_profile() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        let mut series = default_series();
+        series["qualityProfileId"] = json!(9);
+        series["tags"] = json!([5]);
+        fake.add_series(series);
+        fake.add_tag(5, "hq-boosted");
+        fake.add_episodes(web_episodes());
+        add_restore_profiles(&fake);
+        let mut actor = actor_with_restore(&fake, restore_rule(&["42"], Some("web-1080p")));
+
+        actor.prefetch(watching(boosted_user(), 1, 3)).await?;
+        // Already on the boosted profile, so there was nothing to remember
+        assert_eq!(series_tags(&fake), ["hq-boosted"]);
+
+        go_idle().await;
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    // Without a record and without `restore_profile` the series is left alone
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_unknown_previous_profile() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        let mut series = default_series();
+        series["qualityProfileId"] = json!(9);
+        series["tags"] = json!([5]);
+        fake.add_series(series);
+        fake.add_tag(5, "hq-boosted");
+        fake.add_episodes(web_episodes());
+        add_restore_profiles(&fake);
+        let mut actor = actor_with_restore(&fake, restore_rule(&["42"], None));
+
+        actor.prefetch(watching(boosted_user(), 1, 3)).await?;
+        fake.clear_commands();
+
+        go_idle().await;
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(9)
+        );
+        assert_eq!(series_tags(&fake), ["hq-boosted"]);
+        assert!(fake.commands().is_empty());
+        assert!(actor.boosted.is_empty());
+        Ok(())
+    }
+
+    // A profile changed by hand in Sonarr since the boost wins
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_leaves_profile_changed_by_hand() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(web_episodes());
+        add_restore_profiles(&fake);
+        fake.add_quality_profile(make_quality_profile(7, "Any", 0));
+        let mut actor = actor_with_restore(&fake, restore_rule(&["42"], None));
+
+        actor.prefetch(watching(boosted_user(), 1, 3)).await?;
+        fake.set_quality_profile(1234, 7);
+        fake.clear_commands();
+
+        go_idle().await;
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(7)
+        );
+        assert!(fake.commands().is_empty());
+        Ok(())
+    }
+
+    // Coming back to the series mid-restore boosts it again, and the restore
+    // later covers the further progress
+    #[tokio::test]
+    #[test_log::test]
+    async fn boosted_again_during_restore() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(web_episodes());
+        add_restore_profiles(&fake);
+        let mut actor = actor_with_restore(&fake, restore_rule(&["42"], None));
+
+        actor.prefetch(watching(boosted_user(), 1, 3)).await?;
+        fake.replace_file(14, REMUX, true);
+        fake.replace_file(15, REMUX, true);
+        go_idle().await;
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(1)
+        );
+
+        actor.prefetch(watching(boosted_user(), 1, 6)).await?;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(9)
+        );
+        // The restore tag still names the original profile, not the boost
+        assert_eq!(
+            series_tags(&fake),
+            ["hq-boosted", "prefetcharr-restore-1-web-1080p"]
+        );
+        fake.clear_commands();
+
+        go_idle().await;
+        actor.restore_idle().await;
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            fake.commands(),
+            vec![json!({"name": "EpisodeSearch", "episodeIds": [14, 15]})]
+        );
+        Ok(())
+    }
+
+    // Without `restore_after` a boost stays as it always did: no extra tag,
+    // no profile switched back
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_disabled_by_default() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        fake.add_episodes(web_episodes());
+        add_restore_profiles(&fake);
+        let mut rule = restore_rule(&["42"], None);
+        rule.restore_after = None;
+        let mut actor = actor_with_restore(&fake, rule);
+
+        actor.prefetch(watching(boosted_user(), 1, 5)).await?;
+        go_idle().await;
+        actor.restore_idle().await;
+
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(9)
+        );
+        assert_eq!(series_tags(&fake), ["hq-boosted"]);
+        assert!(actor.boosted.is_empty());
+        Ok(())
+    }
+
+    // A dry run walks through the restore without writing anything
+    #[tokio::test]
+    #[test_log::test]
+    async fn restore_dry_run_makes_no_writes() -> Result<(), Box<dyn std::error::Error>> {
+        let fake = FakeSonarr::start().await;
+        fake.add_series(default_series());
+        let mut episodes = web_episodes();
+        episodes[0] = make_episode_with_quality(11, 1234, 1, 1, REMUX, false);
+        fake.add_episodes(episodes);
+        add_restore_profiles(&fake);
+
+        let instance = super::Instance::new(
+            "test".to_string(),
+            crate::sonarr::Client::new(fake.url(), "secret", true).unwrap(),
+            Vec::new(),
+            None,
+            vec![restore_rule(&["42"], Some("WEB-1080p"))],
+        );
+        let mut actor = actor_with_instances(vec![instance], 2, false);
+        actor.pending_ttl = Duration::from_millis(50);
+
+        actor.prefetch(watching(boosted_user(), 1, 3)).await?;
+        go_idle().await;
+        actor.restore_idle().await;
+
+        assert_eq!(
+            fake.series_state(1234)["qualityProfileId"].as_i64(),
+            Some(1)
+        );
+        assert!(fake.series_state(1234)["tags"].is_null());
+        assert!(fake.tags().is_empty());
+        assert!(fake.commands().is_empty());
+        assert!(actor.boosted.is_empty());
         Ok(())
     }
 }

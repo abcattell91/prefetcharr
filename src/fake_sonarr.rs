@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+    http::StatusCode,
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -39,7 +40,7 @@ impl FakeSonarr {
         let router = Router::new()
             .route("/api", get(probe))
             .route("/api/v3/series", get(get_series))
-            .route("/api/v3/series/{id}", put(put_series))
+            .route("/api/v3/series/{id}", get(get_one_series).put(put_series))
             .route("/api/v3/tag", get(get_tags).post(post_tag))
             .route("/api/v3/episode", get(get_episodes))
             .route("/api/v3/episode/monitor", put(put_episode_monitor))
@@ -89,6 +90,28 @@ impl FakeSonarr {
             .unwrap()
             .queue
             .push(json!({"seriesId": series_id, "episodeId": episode_id}));
+    }
+
+    /// Simulate Sonarr importing a new file for an episode. `cutoff_not_met`
+    /// is what Sonarr would compute against the series' current profile.
+    pub fn replace_file(&self, id: i32, quality: (i32, &str), cutoff_not_met: bool) {
+        let mut state = self.state.lock().unwrap();
+        for ep in &mut state.episodes {
+            if ep["id"].as_i64() == Some(i64::from(id)) {
+                ep["hasFile"] = Value::Bool(true);
+                ep["episodeFile"] = episode_file(ep, quality, cutoff_not_met);
+            }
+        }
+    }
+
+    /// Change a series' quality profile, as a user would in Sonarr.
+    pub fn set_quality_profile(&self, series_id: i32, profile_id: i32) {
+        let mut state = self.state.lock().unwrap();
+        for series in &mut state.series {
+            if series["id"].as_i64() == Some(i64::from(series_id)) {
+                series["qualityProfileId"] = json!(profile_id);
+            }
+        }
     }
 
     pub fn tags(&self) -> Vec<Value> {
@@ -164,6 +187,59 @@ pub fn make_quality_profile(id: i32, name: &str, cutoff_format_score: i32) -> Va
     })
 }
 
+/// A quality profile listing `items` as (quality ID, name, allowed), least
+/// preferred first, with upgrades stopping at `cutoff`.
+pub fn make_quality_profile_with_items(
+    id: i32,
+    name: &str,
+    cutoff: i32,
+    items: &[(i32, &str, bool)],
+) -> Value {
+    let items: Vec<Value> = items
+        .iter()
+        .map(|(id, name, allowed)| {
+            json!({"quality": {"id": id, "name": name}, "items": [], "allowed": allowed})
+        })
+        .collect();
+    json!({
+        "id": id,
+        "name": name,
+        "cutoff": cutoff,
+        "cutoffFormatScore": 0,
+        "upgradeAllowed": true,
+        "items": items,
+    })
+}
+
+fn episode_file(episode: &Value, quality: (i32, &str), cutoff_not_met: bool) -> Value {
+    json!({
+        "id": episode["id"],
+        "seriesId": episode["seriesId"],
+        "seasonNumber": episode["seasonNumber"],
+        "qualityCutoffNotMet": cutoff_not_met,
+        "customFormatScore": 0,
+        "quality": {
+            "quality": {"id": quality.0, "name": quality.1},
+            "revision": {"version": 1, "real": 0, "isRepack": false},
+        },
+    })
+}
+
+/// An episode with a file of a given quality. `cutoff_not_met` is what Sonarr
+/// would compute against the series' current profile.
+pub fn make_episode_with_quality(
+    id: i32,
+    series_id: i32,
+    season: i32,
+    episode: i32,
+    quality: (i32, &str),
+    cutoff_not_met: bool,
+) -> Value {
+    let mut ep = make_episode(id, series_id, season, episode, true);
+    ep["episodeFile"] = episode_file(&ep, quality, cutoff_not_met);
+    ep
+}
+
 /// An episode backed by a file, as Sonarr reports it with
 /// `includeEpisodeFile=true`.
 pub fn make_episode_with_file(
@@ -217,6 +293,21 @@ async fn probe() -> &'static str {
 
 async fn get_series(State(state): State<Arc<Mutex<SonarrState>>>) -> Json<Value> {
     Json(Value::Array(state.lock().unwrap().series.clone()))
+}
+
+async fn get_one_series(
+    State(state): State<Arc<Mutex<SonarrState>>>,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, StatusCode> {
+    state
+        .lock()
+        .unwrap()
+        .series
+        .iter()
+        .find(|s| s["id"].as_i64() == Some(i64::from(id)))
+        .cloned()
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 // Sonarr behavior: PUT /api/v3/series/{id} updates the series. When a season's

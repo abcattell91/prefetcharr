@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already meet the profile, are in the download queue, have not aired, or were
   searched within `search_cooldown` are skipped. Reverting a boost is manual,
   via the tag in Sonarr's series editor.
+- Optional `restore_after` on a boost rule. The quality profile a series had
+  before its boost is recorded in a `prefetcharr-restore-…` tag. Once nobody
+  has watched the series for `restore_after` seconds, it is switched back to
+  that profile, and the episodes the boosted viewers finished are searched
+  again if their file is of a quality the profile does not allow. Once all of
+  them are back, the boost tag is removed. Sonarr only replaces those files if
+  the restored profile ranks the boosted qualities below its cutoff;
+  prefetcharr warns when it does not. `restore_profile` covers series boosted
+  before their profile could be recorded.
 - `dry_run` option that logs every intended change to Sonarr without applying
   any of them.
 - Retry searches for prefetched episodes that never turned up. While a series is

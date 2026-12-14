@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
 use reqwest::{
@@ -53,6 +53,11 @@ impl Client {
             http,
             dry_run,
         })
+    }
+
+    /// Whether writes are logged instead of performed.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
     }
 
     fn url(&self, path: &str) -> Result<Url> {
@@ -132,6 +137,20 @@ impl Client {
         Ok(series)
     }
 
+    /// A single series, or `None` if Sonarr no longer has it.
+    #[instrument(skip(self))]
+    pub async fn series_by_id(&self, id: i32) -> Result<Option<SeriesResource>> {
+        let response = self
+            .http
+            .get(self.url(&format!("series/{id}"))?)
+            .send()
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(response.error_for_status()?.json().await?))
+    }
+
     #[instrument(skip_all)]
     async fn tags(&self) -> Result<Vec<TagResource>> {
         let tags = self
@@ -157,6 +176,17 @@ impl Client {
             .into_iter()
             .find_map(|t| (t.label.as_deref() == Some(label)).then_some(t.id))
             .context("tag not known")
+    }
+
+    /// Every tag Sonarr knows, by ID.
+    pub async fn tag_labels(&self) -> Result<HashMap<i32, String>> {
+        Ok(self
+            .tags()
+            .await
+            .context("retrieving tags")?
+            .into_iter()
+            .filter_map(|t| Some((t.id, t.label?)))
+            .collect())
     }
 
     #[instrument(skip(self))]
@@ -194,7 +224,7 @@ impl Client {
     }
 
     #[instrument(skip_all)]
-    async fn quality_profiles(&self) -> Result<Vec<QualityProfileResource>> {
+    pub async fn quality_profiles(&self) -> Result<Vec<QualityProfileResource>> {
         let profiles = self
             .get::<Value, ()>("qualityprofile", None)
             .await?
@@ -552,8 +582,34 @@ pub struct EpisodeFileResource {
     pub quality_cutoff_not_met: bool,
     #[serde(default)]
     pub custom_format_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityModel>,
     #[serde(flatten)]
     other: serde_json::Value,
+}
+
+impl EpisodeFileResource {
+    /// The quality Sonarr detected for the file, if it reported one.
+    pub fn quality(&self) -> Option<&Quality> {
+        self.quality.as_ref().map(|q| &q.quality)
+    }
+}
+
+/// A file's quality as Sonarr reports it: the quality itself plus a revision
+/// (proper/repack) that nothing here needs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityModel {
+    pub quality: Quality,
+    #[serde(flatten)]
+    other: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Quality {
+    pub id: i32,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -567,6 +623,62 @@ pub struct QualityProfileResource {
     pub cutoff_format_score: Option<i32>,
     #[serde(default)]
     pub upgrade_allowed: Option<bool>,
+    /// ID of the quality, or of the quality group, upgrades stop at
+    #[serde(default)]
+    pub cutoff: Option<i32>,
+    /// Every quality Sonarr knows, most preferred last, each either wanted
+    /// (`allowed`) or not
+    #[serde(default)]
+    pub items: Vec<QualityProfileItem>,
+}
+
+/// One row of a quality profile: either a single quality or a named group of
+/// qualities that count as equal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityProfileItem {
+    /// Set for groups only
+    #[serde(default)]
+    pub id: Option<i32>,
+    /// Set for groups only
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Set for single qualities only
+    #[serde(default)]
+    pub quality: Option<Quality>,
+    /// The members of a group
+    #[serde(default)]
+    pub items: Vec<QualityProfileItem>,
+    #[serde(default)]
+    pub allowed: bool,
+}
+
+impl QualityProfileResource {
+    /// Whether the profile wants files of this quality at all. `None` if the
+    /// profile does not list it, which Sonarr never does on purpose.
+    ///
+    /// A quality inside a group is wanted when the group is: Sonarr only lets
+    /// whole groups be ticked.
+    pub fn allows(&self, quality_id: i32) -> Option<bool> {
+        self.items.iter().find_map(|item| {
+            let listed = item.quality.as_ref().is_some_and(|q| q.id == quality_id)
+                || item
+                    .items
+                    .iter()
+                    .any(|i| i.quality.as_ref().is_some_and(|q| q.id == quality_id));
+            listed.then_some(item.allowed)
+        })
+    }
+
+    /// Name of the quality or group upgrades stop at, for log messages.
+    pub fn cutoff_name(&self) -> Option<&str> {
+        let cutoff = self.cutoff?;
+        self.items.iter().find_map(|item| match &item.quality {
+            Some(q) if q.id == cutoff => Some(q.name.as_str()),
+            None if item.id == Some(cutoff) => item.name.as_deref(),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -697,6 +809,28 @@ impl SeriesResource {
         }
 
         changed
+    }
+
+    /// Add a tag, dropping `stale` ones first. Returns whether anything
+    /// changed.
+    pub fn replace_tag(&mut self, tag_id: i32, stale: &[i32]) -> bool {
+        let tags = self.tags.get_or_insert_with(Vec::new);
+        let before = tags.clone();
+        tags.retain(|t| *t == tag_id || !stale.contains(t));
+        if !tags.contains(&tag_id) {
+            tags.push(tag_id);
+        }
+        *tags != before
+    }
+
+    /// Remove the given tags. Returns whether any of them was present.
+    pub fn remove_tags(&mut self, ids: &[i32]) -> bool {
+        let Some(tags) = self.tags.as_mut() else {
+            return false;
+        };
+        let before = tags.len();
+        tags.retain(|t| !ids.contains(t));
+        tags.len() != before
     }
 }
 

@@ -294,6 +294,29 @@ async fn sonarr_instances(config: &Config) -> anyhow::Result<Vec<process::Instan
                     "Cannot resolve the boost quality profile: {e:#}"
                 ),
             }
+
+            if let Some(after) = boost.restore_after {
+                info!(
+                    instance = name,
+                    profile = boost.quality_profile,
+                    "Restoring boosted series {after}s after the last viewer leaves"
+                );
+            }
+            if let Some(restore_profile) = &boost.restore_profile {
+                if boost.restore_after.is_none() {
+                    warn!(
+                        instance = name,
+                        "`restore_profile` has no effect without `restore_after`"
+                    );
+                }
+                if let Err(e) = client.resolve_quality_profile(restore_profile).await {
+                    warn!(
+                        instance = name,
+                        profile = restore_profile,
+                        "Cannot resolve the restore quality profile: {e:#}"
+                    );
+                }
+            }
         }
 
         instances.push(process::Instance::new(

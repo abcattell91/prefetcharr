@@ -57,6 +57,15 @@ pub struct Boost {
     /// Don't search an episode again within this many seconds
     #[serde(default = "default_search_cooldown")]
     pub search_cooldown: u64,
+    /// Once nobody has watched a boosted series for this many seconds, switch
+    /// it back to its previous quality profile and re-fetch the episodes the
+    /// boosted users have finished. Unset: never, reverting stays manual.
+    #[serde(default)]
+    pub restore_after: Option<u64>,
+    /// Profile to switch back to when the previous one is not known, as for
+    /// series boosted before restoring was enabled
+    #[serde(default)]
+    pub restore_profile: Option<String>,
 }
 
 fn default_boost_prefetch_num() -> usize {
@@ -313,6 +322,8 @@ mod test {
               prefetch_num = 3
               tag = "hq-boosted"
               search_cooldown = 3600
+              restore_after = 7200
+              restore_profile = "Anime-1080p"
             "#,
         )
         .unwrap();
@@ -333,12 +344,16 @@ mod test {
         assert_eq!(boost.prefetch_num, 5);
         assert_eq!(boost.tag, "prefetcharr-boosted");
         assert_eq!(boost.search_cooldown, 60 * 60 * 12);
+        assert_eq!(boost.restore_after, None);
+        assert_eq!(boost.restore_profile, None);
 
         let boost = &sonarr[1].boost[0];
         assert_eq!(boost.users, ["abcattell91", "42"]);
         assert_eq!(boost.prefetch_num, 3);
         assert_eq!(boost.tag, "hq-boosted");
         assert_eq!(boost.search_cooldown, 3600);
+        assert_eq!(boost.restore_after, Some(7200));
+        assert_eq!(boost.restore_profile.as_deref(), Some("Anime-1080p"));
     }
 
     // A mistyped instance key must fail loudly. Written as `[[sonarr-anime]]`
